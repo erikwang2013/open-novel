@@ -3,7 +3,10 @@ package data
 import (
 	"context"
 	"fmt"
+	"log"
+	"os"
 	"reflect"
+	"strconv"
 
 	"github.com/bwmarrin/snowflake"
 	"github.com/redis/go-redis/v9"
@@ -22,12 +25,24 @@ type Data struct {
 	ES    *ES
 }
 
-// sfNode snowflake 单节点生成器：应用单实例部署，node id 固定 1。
-// 多实例时给每实例不同 node id（0..1023），届时从环境变量读入替换常量。
+// sfNodeIDFromEnv 读 SNOWFLAKE_NODE_ID（0..1023），未设置默认 1（兼容单实例）。
+// 负载均衡多实例部署必须给每实例分配不同 node id，否则同毫秒可能生成重复主键。
+func sfNodeIDFromEnv() int64 {
+	s := os.Getenv("SNOWFLAKE_NODE_ID")
+	if s == "" {
+		return 1
+	}
+	v, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || v < 0 || v > 1023 {
+		panic("invalid SNOWFLAKE_NODE_ID " + strconv.Quote(s) + " (want 0..1023)")
+	}
+	return v
+}
+
 var sfNode = func() *snowflake.Node {
-	n, err := snowflake.NewNode(1)
+	n, err := snowflake.NewNode(sfNodeIDFromEnv())
 	if err != nil {
-		panic(err) // 仅 node id 越界才出错，常量 1 永不触发
+		panic(err)
 	}
 	return n
 }()
@@ -85,6 +100,18 @@ func NewData(c *conf.Data) (*Data, error) {
 	// 主键改由应用层 snowflake 分配（表已去 AUTO_INCREMENT，见 sql/init.sql 迁移段）。
 	// 同名字注册会覆盖而非叠加，多次 NewData 也安全。
 	db.Callback().Create().Before("gorm:create").Register("snowflake:assign_id", assignSnowflakeID)
+	// 存量库幂等建 outbox 表（新库同样由 sql/init.sql 创建）。
+	if err := db.Exec(`CREATE TABLE IF NOT EXISTS novel_outbox (
+  id          BIGINT UNSIGNED NOT NULL PRIMARY KEY,
+  kind        VARCHAR(32)  NOT NULL,
+  payload     VARCHAR(512) NOT NULL DEFAULT '',
+  attempts    INT          NOT NULL DEFAULT 0,
+  next_try_at DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  created_at  DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  KEY idx_next_try (next_try_at, id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`).Error; err != nil {
+		return nil, fmt.Errorf("create outbox table: %w", err)
+	}
 	if err := db.Use(dbresolver.Register(dbresolver.Config{
 		Replicas: []gorm.Dialector{mysql.Open(replica)},
 	})); err != nil {
@@ -105,8 +132,10 @@ func newRedis(addr string) *redis.Client {
 	return redis.NewClient(&redis.Options{Addr: addr})
 }
 
-// WriteAudit 追加管理操作审计日志（best-effort，失败不阻断主流程）。
+// WriteAudit 追加管理操作审计日志（best-effort，失败只记日志不阻断主流程）。
 func WriteAudit(db *gorm.DB, ctx context.Context, adminID int64, action, targetType, targetID, detail string) {
 	uid := adminID
-	db.WithContext(ctx).Create(&AuditLog{UserID: &uid, Action: action, TargetType: targetType, TargetID: targetID, Detail: detail})
+	if err := db.WithContext(ctx).Create(&AuditLog{UserID: &uid, Action: action, TargetType: targetType, TargetID: targetID, Detail: detail}).Error; err != nil {
+		log.Printf("audit: write failed action=%s target=%s/%s: %v", action, targetType, targetID, err)
+	}
 }

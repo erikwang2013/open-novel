@@ -40,6 +40,18 @@ type AuditLog struct {
 
 func (AuditLog) TableName() string { return "novel_audit_log" }
 
+// Outbox 事务性副作用任务：与业务写入同事务登记，worker 重试直至成功（ES 同步 / CDN purge / 缓存失效）。
+type Outbox struct {
+	ID        uint64    `gorm:"primaryKey;column:id"`
+	Kind      string    `gorm:"column:kind"`
+	Payload   string    `gorm:"column:payload"`
+	Attempts  int       `gorm:"column:attempts"`
+	NextTryAt time.Time `gorm:"column:next_try_at"`
+	CreatedAt time.Time `gorm:"column:created_at"`
+}
+
+func (Outbox) TableName() string { return "novel_outbox" }
+
 type Book struct {
 	ID        uint64    `gorm:"column:id"`
 	Title     string    `gorm:"column:title"`

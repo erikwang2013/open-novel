@@ -16,6 +16,7 @@ import (
 	"github.com/go-kratos/kratos/v2/middleware/recovery"
 	"github.com/go-kratos/kratos/v2/transport/grpc"
 	khttp "github.com/go-kratos/kratos/v2/transport/http"
+	"github.com/redis/go-redis/v9"
 
 	adminv1 "open-novel/backend/api/admin/v1"
 	bookv1 "open-novel/backend/api/book/v1"
@@ -40,7 +41,7 @@ var rateLimits = map[string]int{
 	"/api/payments/webhook/{provider}": 30,
 }
 
-func NewHTTPServer(c *conf.Server, am *pkg.AuthManager, logger log.Logger,
+func NewHTTPServer(c *conf.Server, am *pkg.AuthManager, rdb *redis.Client, logger log.Logger,
 	user *service.UserService, book *service.BookService, chapter *service.ChapterService,
 	comment *service.CommentService, search *service.SearchService, rec *service.RecommendationService,
 	pay *service.PaymentService, admin *service.AdminService,
@@ -51,8 +52,8 @@ func NewHTTPServer(c *conf.Server, am *pkg.AuthManager, logger log.Logger,
 			recovery.Recovery(),
 			logging.Server(logger),
 			middleware.ApiVersion(),
-			middleware.RateLimit(rateLimits),
-			middleware.Security(),
+			middleware.RateLimit(rateLimits, rdb),
+			middleware.Security(rdb),
 			middleware.RawBody(),
 			middleware.OptionalAuth(am),
 		),

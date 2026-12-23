@@ -12,6 +12,29 @@ import (
 	"open-novel/backend/internal/conf"
 )
 
+// TestSnowflakeNodeIDFromEnv: SNOWFLAKE_NODE_ID 缺省 1，合法值 0..1023，非法值 panic。
+func TestSnowflakeNodeIDFromEnv(t *testing.T) {
+	t.Setenv("SNOWFLAKE_NODE_ID", "")
+	if got := sfNodeIDFromEnv(); got != 1 {
+		t.Fatalf("default node id: want 1, got %d", got)
+	}
+	t.Setenv("SNOWFLAKE_NODE_ID", "7")
+	if got := sfNodeIDFromEnv(); got != 7 {
+		t.Fatalf("node id: want 7, got %d", got)
+	}
+	for _, bad := range []string{"-1", "1024", "abc"} {
+		t.Setenv("SNOWFLAKE_NODE_ID", bad)
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Fatalf("node id %q should panic", bad)
+				}
+			}()
+			sfNodeIDFromEnv()
+		}()
+	}
+}
+
 func TestSnowflakeID(t *testing.T) {
 	d, err := NewData(&conf.Data{
 		DbDsn:          "root:novel_dev_2026@tcp(127.0.0.1:3307)/novel?charset=utf8mb4&parseTime=True&loc=Local",

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -116,11 +117,26 @@ func (uc *AdminUsecase) TranslateBook(ctx context.Context, bookID uint64, lang s
 	if err != nil {
 		return nil, err
 	}
-	if err := upsertTranslation(uc.db, bookID, lang, out[0], out[1], ""); err != nil {
+	var taskIDs []uint64
+	err = uc.db.Clauses(gormdb.Write).Transaction(func(tx *gorm.DB) error {
+		if err := upsertTranslation(tx, bookID, lang, out[0], out[1], ""); err != nil {
+			return err
+		}
+		k1, err := enqueueTask(tx, outboxCacheDel, fmt.Sprintf("book:%d:%s", bookID, lang))
+		if err != nil {
+			return err
+		}
+		k2, err := enqueueTask(tx, outboxSearchSync, strconv.FormatUint(bookID, 10))
+		if err != nil {
+			return err
+		}
+		taskIDs = append(taskIDs, k1, k2)
+		return nil
+	})
+	if err != nil {
 		return nil, pkg.ErrAdminDB
 	}
-	uc.cache.Del(ctx, fmt.Sprintf("book:%d:%s", bookID, lang))
-	syncBookIndexBestEffort(ctx, uc.db, uc.search, bookID) // 翻译结果同步搜索索引
+	runOutboxNow(ctx, uc.db, uc.cache, uc.search, taskIDs...)
 	return &data.BookTranslation{BookID: bookID, Lang: lang, Title: out[0], Summary: out[1]}, nil
 }
 
@@ -178,6 +194,8 @@ func (uc *AdminUsecase) TranslateBookChapters(ctx context.Context, bookID uint64
 		}
 	}
 	res := &ChaptersTranslateResult{Total: len(chapters)}
+	pattern := fmt.Sprintf("chapter:content:%d:*:%s", bookID, lang)
+	var taskIDs []uint64
 	for _, ch := range chapters {
 		if _, ok := srcContent[ch.ID]; !ok {
 			res.Failed++
@@ -190,17 +208,31 @@ func (uc *AdminUsecase) TranslateBookChapters(ctx context.Context, bookID uint64
 			res.FailedChapters = append(res.FailedChapters, ch.ChapterNo)
 			continue
 		}
-		if err := uc.db.Clauses(gormdb.Write).Model(&data.ChapterContent{}).
-			Where("chapter_id = ? AND lang = ?", ch.ID, lang).
-			Assign(data.ChapterContent{Content: out[1]}).
-			FirstOrCreate(&data.ChapterContent{ChapterID: ch.ID, Lang: lang, Content: out[1]}).Error; err != nil {
+		// 每章与缓存失效任务同事务提交：中途中断时已落库章节的缓存也会被 worker 失效
+		var taskID uint64
+		err = uc.db.Clauses(gormdb.Write).Transaction(func(tx *gorm.DB) error {
+			if err := tx.Model(&data.ChapterContent{}).
+				Where("chapter_id = ? AND lang = ?", ch.ID, lang).
+				Assign(data.ChapterContent{Content: out[1]}).
+				FirstOrCreate(&data.ChapterContent{ChapterID: ch.ID, Lang: lang, Content: out[1]}).Error; err != nil {
+				return err
+			}
+			id, err := enqueueTask(tx, outboxCacheDelPattern, pattern)
+			if err != nil {
+				return err
+			}
+			taskID = id
+			return nil
+		})
+		if err != nil {
 			res.Failed++
 			res.FailedChapters = append(res.FailedChapters, ch.ChapterNo)
 			continue
 		}
+		taskIDs = append(taskIDs, taskID)
 		res.Succeeded++
 	}
-	// 失效章节正文缓存，避免 C 端读到旧值
-	uc.cache.DelPattern(ctx, fmt.Sprintf("chapter:content:%d:*:%s", bookID, lang))
+	// 失效章节正文缓存，避免 C 端读到旧值（失败由 worker 重试）
+	runOutboxNow(ctx, uc.db, uc.cache, uc.search, taskIDs...)
 	return res, nil
 }

@@ -54,6 +54,7 @@ func (uc *ChapterUsecase) CreateChapter(ctx context.Context, bookID uint64, chap
 		lang = "zh-CN"
 	}
 	ch := data.Chapter{BookID: bookID, ChapterNo: chapterNo, Title: title, Status: 1}
+	var taskIDs []uint64
 	// FORCE_MASTER: 建章后立即可读列表，避免主从延迟读不到
 	err := uc.db.Clauses(gormdb.Write).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Create(&ch).Error; err != nil {
@@ -64,15 +65,25 @@ func (uc *ChapterUsecase) CreateChapter(ctx context.Context, bookID uint64, chap
 			return err
 		}
 		ch.WordCount = uint32(len([]rune(content)))
-		return tx.Model(&ch).Update("word_count", ch.WordCount).Error
+		if err := tx.Model(&ch).Update("word_count", ch.WordCount).Error; err != nil {
+			return err
+		}
+		// 目录缓存失效 + CDN 失效（新章节清同名旧 key）同事务登记，失败由 worker 重试
+		k1, err := enqueueTask(tx, outboxCacheDelPattern, fmt.Sprintf("chapter:list:%d:*", bookID))
+		if err != nil {
+			return err
+		}
+		k2, err := enqueueCdnPurge(tx, ch.ID, []string{lang})
+		if err != nil {
+			return err
+		}
+		taskIDs = append(taskIDs, k1, k2)
+		return nil
 	})
 	if err != nil {
 		return nil, pkg.ErrChapterCflt
 	}
-	// 目录缓存失效：新建章节后列表必须立即包含本章
-	uc.cache.DelPattern(ctx, fmt.Sprintf("chapter:list:%d:*", bookID))
-	// CDN 失效：新建章节清掉同名旧 key（若存在）；未启用或未配 purge 端点时为空操作
-	PurgeChapterAsync(ch.ID, lang)
+	runOutboxNow(ctx, uc.db, uc.cache, nil, taskIDs...)
 	return &ChapterItem{ID: ch.ID, BookID: ch.BookID, ChapterNo: ch.ChapterNo, Title: ch.Title,
 		WordCount: ch.WordCount, IsVip: ch.IsVip, Status: ch.Status,
 		CreatedAt: ch.CreatedAt.Format("2006-01-02T15:04:05Z07:00")}, nil
@@ -271,20 +282,38 @@ func (uc *ChapterUsecase) SetChapterStatus(ctx context.Context, adminID int64, i
 	if err := uc.db.WithContext(ctx).First(&ch, id).Error; err != nil {
 		return pkg.ErrChapterNF
 	}
-	res := uc.db.Clauses(gormdb.Write).Model(&data.Chapter{}).Where("id = ?", id).Update("status", status)
-	if res.Error != nil {
+	var taskIDs []uint64
+	err := uc.db.Clauses(gormdb.Write).Transaction(func(tx *gorm.DB) error {
+		res := tx.Model(&data.Chapter{}).Where("id = ?", id).Update("status", status)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return pkg.ErrChapterNF
+		}
+		// CDN 失效：状态变更影响所有语言版本，收集 langs 单次多 key 广播（§4.1 合批）
+		var langs []string
+		if err := tx.Model(&data.ChapterContent{}).Where("chapter_id = ?", id).Distinct().Pluck("lang", &langs).Error; err != nil {
+			cdnLog.Log(log.LevelWarn, "msg", "cdn purge langs pluck failed", "id", strconv.FormatUint(id, 10), "err", err.Error())
+		}
+		k1, err := enqueueTask(tx, outboxCacheDelPattern, fmt.Sprintf("chapter:list:%d:*", ch.BookID))
+		if err != nil {
+			return err
+		}
+		k2, err := enqueueCdnPurge(tx, id, langs)
+		if err != nil {
+			return err
+		}
+		taskIDs = append(taskIDs, k1, k2)
+		return nil
+	})
+	if err != nil {
+		if err == pkg.ErrChapterNF {
+			return err
+		}
 		return pkg.ErrChapterDB
 	}
-	if res.RowsAffected == 0 {
-		return pkg.ErrChapterNF
-	}
-	uc.cache.DelPattern(ctx, fmt.Sprintf("chapter:list:%d:*", ch.BookID))
-	// CDN 失效：状态变更影响所有语言版本，收集 langs 单次多 key 广播（§4.1 合批）
-	var langs []string
-	if err := uc.db.WithContext(ctx).Model(&data.ChapterContent{}).Where("chapter_id = ?", id).Distinct().Pluck("lang", &langs).Error; err != nil {
-		cdnLog.Log(log.LevelWarn, "msg", "cdn purge langs pluck failed", "id", strconv.FormatUint(id, 10), "err", err.Error())
-	}
-	PurgeChaptersAsync(id, langs)
+	runOutboxNow(ctx, uc.db, uc.cache, nil, taskIDs...)
 	data.WriteAudit(uc.db, ctx, adminID, "chapter_status", "chapter", strconv.FormatUint(id, 10), fmt.Sprintf("status=%d", status))
 	return nil
 }

@@ -8,7 +8,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"strconv"
 	"strings"
 
@@ -156,6 +155,7 @@ func (uc *BookUsecase) CreateBook(ctx context.Context, req CreateBookParams) (id
 	}
 	b := data.Book{Title: req.Title, Author: strings.TrimSpace(req.Author), Summary: req.Summary,
 		Cover: req.Cover, Lang: req.Lang, IsVip: req.IsVip, Status: 1}
+	var taskIDs []uint64
 	err = uc.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Create(&b).Error; err != nil {
 			return err
@@ -175,13 +175,22 @@ func (uc *BookUsecase) CreateBook(ctx context.Context, req CreateBookParams) (id
 				return err
 			}
 		}
+		// 新书入榜失效榜单缓存 + 建书自动入搜索索引（#23）；同事务登记，worker 兜底重试
+		k1, err := enqueueTask(tx, outboxCacheDelPattern, "recommend:*")
+		if err != nil {
+			return err
+		}
+		k2, err := enqueueTask(tx, outboxSearchSync, strconv.FormatUint(b.ID, 10))
+		if err != nil {
+			return err
+		}
+		taskIDs = append(taskIDs, k1, k2)
 		return nil
 	})
 	if err != nil {
 		return 0, pkg.ErrBookInternal
 	}
-	uc.cache.DelPattern(ctx, "recommend:*")              // 新书入榜：失效热门/最新榜单缓存
-	syncBookIndexBestEffort(ctx, uc.db, uc.search, b.ID) // 建书自动入搜索索引（#23）
+	runOutboxNow(ctx, uc.db, uc.cache, uc.search, taskIDs...)
 	return b.ID, nil
 }
 
@@ -195,12 +204,27 @@ func (uc *BookUsecase) UpsertTranslation(ctx context.Context, id uint64, lang, t
 	if err := uc.db.WithContext(ctx).Model(&data.Book{}).Where("id = ?", id).Count(&cnt).Error; err != nil || cnt == 0 {
 		return pkg.ErrBookNF
 	}
-	if err := upsertTranslation(uc.db, id, lang, title, summary, cover); err != nil {
+	var taskIDs []uint64
+	err := uc.db.Clauses(gormdb.Write).Transaction(func(tx *gorm.DB) error {
+		if err := upsertTranslation(tx, id, lang, title, summary, cover); err != nil {
+			return err
+		}
+		// 翻译更新后立即失效缓存键，避免旧值残留；并同步搜索索引（#23）
+		k1, err := enqueueTask(tx, outboxCacheDel, fmt.Sprintf("book:%d:%s", id, lang))
+		if err != nil {
+			return err
+		}
+		k2, err := enqueueTask(tx, outboxSearchSync, strconv.FormatUint(id, 10))
+		if err != nil {
+			return err
+		}
+		taskIDs = append(taskIDs, k1, k2)
+		return nil
+	})
+	if err != nil {
 		return pkg.ErrBookInternal
 	}
-	// 翻译更新后立即失效缓存键，避免旧值残留
-	uc.cache.Del(ctx, fmt.Sprintf("book:%d:%s", id, lang))
-	syncBookIndexBestEffort(ctx, uc.db, uc.search, id) // 翻译变更同步搜索索引（#23）
+	runOutboxNow(ctx, uc.db, uc.cache, uc.search, taskIDs...)
 	return nil
 }
 
@@ -209,25 +233,37 @@ func (uc *BookUsecase) SetBookStatus(ctx context.Context, adminID int64, id uint
 	if id == 0 || (status != 0 && status != 1) {
 		return pkg.ErrBookArg
 	}
-	res := uc.db.Clauses(gormdb.Write).Model(&data.Book{}).Where("id = ?", id).Update("status", status)
-	if res.Error != nil {
+	var taskIDs []uint64
+	err := uc.db.Clauses(gormdb.Write).Transaction(func(tx *gorm.DB) error {
+		res := tx.Model(&data.Book{}).Where("id = ?", id).Update("status", status)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return pkg.ErrBookNF
+		}
+		for _, task := range []struct{ kind, payload string }{
+			{outboxCacheDelPattern, "recommend:*"},
+			{outboxCacheDelPattern, fmt.Sprintf("book:%d:*", id)},
+			{outboxSearchSync, strconv.FormatUint(id, 10)},
+		} {
+			tid, err := enqueueTask(tx, task.kind, task.payload)
+			if err != nil {
+				return err
+			}
+			taskIDs = append(taskIDs, tid)
+		}
+		return nil
+	})
+	if err != nil {
+		if err == pkg.ErrBookNF {
+			return err
+		}
 		return pkg.ErrBookInternal
 	}
-	if res.RowsAffected == 0 {
-		return pkg.ErrBookNF
-	}
-	uc.cache.DelPattern(ctx, "recommend:*")
-	uc.cache.DelPattern(ctx, fmt.Sprintf("book:%d:*", id))
-	syncBookIndexBestEffort(ctx, uc.db, uc.search, id)
+	runOutboxNow(ctx, uc.db, uc.cache, uc.search, taskIDs...)
 	data.WriteAudit(uc.db, ctx, adminID, "book_status", "book", strconv.FormatUint(id, 10), fmt.Sprintf("status=%d", status))
 	return nil
-}
-
-// syncBookIndexBestEffort 将书籍同步到搜索索引；索引失败只记日志，不阻塞建书/翻译/上下架。
-func syncBookIndexBestEffort(ctx context.Context, db *gorm.DB, search *SearchUsecase, bookID uint64) {
-	if err := syncBookIndex(ctx, db, search, bookID); err != nil {
-		log.Printf("book: sync index failed id=%d: %v", bookID, err)
-	}
 }
 
 // syncBookIndex 从 DB 组装多语言文档并写入搜索索引（建书/翻译/上下架共用）。

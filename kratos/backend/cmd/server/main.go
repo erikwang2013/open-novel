@@ -66,10 +66,15 @@ func main() {
 	paySvc := service.NewPaymentService(payUc)
 	adminSvc := service.NewAdminService(biz.NewAdminUsecase(d, searchUc))
 
-	httpSrv := server.NewHTTPServer(cfg.Server, am, logger,
+	httpSrv := server.NewHTTPServer(cfg.Server, am, d.RDB, logger,
 		userSvc, bookSvc, chapterSvc, commentSvc, searchSvc, recSvc, paySvc, adminSvc)
 	grpcSrv := server.NewGRPCServer(cfg.Server, am, logger,
 		userSvc, bookSvc, chapterSvc, commentSvc, searchSvc, recSvc, paySvc, adminSvc)
+
+	// 后台任务：重试 outbox 副作用任务（ES 同步 / CDN purge / 缓存失效）+ 关闭超时未支付订单
+	workerCtx, stopWorker := context.WithCancel(context.Background())
+	defer stopWorker()
+	go biz.RunOutboxWorker(workerCtx, d, searchUc)
 
 	app := kratos.New(
 		kratos.Name("open-novel"),

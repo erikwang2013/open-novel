@@ -28,38 +28,47 @@ func NewManager(providers []Provider) *Manager { return &Manager{providers: prov
 // Providers 当前厂商列表（测试/诊断用）。
 func (m *Manager) Providers() []Provider { return m.providers }
 
-// Purge 并发广播；每厂商失败仅记日志（best-effort，§4.1 ponytail 语义不变）。
-func (m *Manager) Purge(ctx context.Context, keys []string) {
+// Purge 并发广播，返回任一厂商的失败（供 outbox 重试；调用方可忽略）。
+func (m *Manager) Purge(ctx context.Context, keys []string) error {
 	if len(m.providers) == 0 || len(keys) == 0 {
-		return
+		return nil
 	}
 	keys = dedupe(keys)
 	var wg sync.WaitGroup
+	errs := make(chan error, len(m.providers))
 	for _, p := range m.providers {
 		wg.Add(1)
 		go func(p Provider) {
 			defer wg.Done()
-			m.purgeOne(ctx, p, keys)
+			if err := m.purgeOne(ctx, p, keys); err != nil {
+				errs <- err
+			}
 		}(p)
 	}
 	wg.Wait()
+	close(errs)
+	for err := range errs {
+		return err
+	}
+	return nil
 }
 
-// purgeOne 单厂商发送：429/5xx 重试一次（1s 退避），仍失败记 warn。
-// ponytail: 固定 1s 退避 + 单次重试；重试不感知 ctx 且整批重跑，best-effort 语义可容忍（旧内容最坏滞留 1h）；可靠失效需队列，暂不做。
-func (m *Manager) purgeOne(ctx context.Context, p Provider, keys []string) {
+// purgeOne 单厂商发送：429/5xx 重试一次（1s 退避），仍失败记 warn 并返回错误。
+// ponytail: 固定 1s 退避 + 单次重试；重试不感知 ctx 且整批重跑，更长期的重试由上层 outbox 负责。
+func (m *Manager) purgeOne(ctx context.Context, p Provider, keys []string) error {
 	for attempt := 0; attempt < 2; attempt++ {
 		err := p.Purge(ctx, keys)
 		if err == nil {
-			return
+			return nil
 		}
 		if attempt == 0 && httpRetriable(err) {
 			time.Sleep(time.Second)
 			continue
 		}
 		log.Printf("[cdn] %s purge failed: %v", p.Name(), err)
-		return
+		return err
 	}
+	return nil
 }
 
 // retriableError 可重试的 HTTP 错误（429/5xx）。

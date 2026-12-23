@@ -53,10 +53,22 @@ func (uc *CommentUsecase) CreateComment(ctx context.Context, uid int64, bookID u
 		return nil, pkg.ErrCommentArg
 	}
 	c := data.Comment{BookID: bookID, ChapterID: chapterID, UserID: uint64(uid), Content: content, Status: 1}
-	if err := uc.db.Clauses(gormdb.Write).Create(&c).Error; err != nil {
+	var taskIDs []uint64
+	err := uc.db.Clauses(gormdb.Write).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(&c).Error; err != nil {
+			return err
+		}
+		id, err := enqueueTask(tx, outboxCacheDelPattern, "recommend:*") // 评论影响热门榜：失效榜单缓存
+		if err != nil {
+			return err
+		}
+		taskIDs = append(taskIDs, id)
+		return nil
+	})
+	if err != nil {
 		return nil, pkg.ErrCommentDB
 	}
-	uc.cache.DelPattern(ctx, "recommend:*") // 评论影响热门榜：失效榜单缓存
+	runOutboxNow(ctx, uc.db, uc.cache, nil, taskIDs...)
 	it := toCommentItem(c)
 	return &it, nil
 }

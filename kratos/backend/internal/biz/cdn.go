@@ -51,22 +51,33 @@ func PurgeChapterAsync(chapterID uint64, lang string) {
 	PurgeChaptersAsync(chapterID, []string{lang})
 }
 
-// PurgeChaptersAsync 一次广播多 lang 章节 key；fire-and-forget + 5s 超时，失败仅记日志。
-func PurgeChaptersAsync(chapterID uint64, langs []string) {
+// purgeChapters 同步执行一次章节 key 广播（上层控制超时），返回错误供 outbox 重试。
+// 未配置 CDN_PURGE_URL 时为空操作。
+func purgeChapters(ctx context.Context, chapterID uint64, langs []string) error {
 	if len(langs) == 0 {
-		return
+		return nil
+	}
+	m := currentManager()
+	if m == nil {
+		return nil
 	}
 	keys := make([]string, 0, len(langs))
 	for _, l := range langs {
 		keys = append(keys, ChapterKey(chapterID, l))
 	}
-	m := currentManager()
-	if m == nil {
+	return m.Purge(ctx, keys)
+}
+
+// PurgeChaptersAsync 一次广播多 lang 章节 key；fire-and-forget + 5s 超时，失败仅记日志。
+func PurgeChaptersAsync(chapterID uint64, langs []string) {
+	if len(langs) == 0 || currentManager() == nil {
 		return
 	}
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		m.Purge(ctx, keys)
+		if err := purgeChapters(ctx, chapterID, langs); err != nil {
+			cdnLog.Log(log.LevelWarn, "msg", "cdn purge failed", "err", err.Error())
+		}
 	}()
 }

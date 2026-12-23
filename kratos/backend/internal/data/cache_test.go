@@ -72,3 +72,38 @@ func TestCacheL1Expiry(t *testing.T) {
 		t.Fatal("过期条目不应命中")
 	}
 }
+
+// TestCacheL1InvalidateAcrossInstances: 一个实例 Del/DelPattern 后经 Redis 广播，
+// 另一实例的本地 L1 失效（模拟负载均衡多实例）。
+func TestCacheL1InvalidateAcrossInstances(t *testing.T) {
+	c1 := newTestCache(t)
+	c2 := newTestCache(t)
+	ctx := context.Background()
+	key := "l1:cross:" + time.Now().Format("150405.000000")
+
+	c1.Set(ctx, key, "v1", time.Minute)
+	if v, ok := c2.Get(ctx, key); !ok || v != "v1" {
+		t.Fatalf("c2 应回源 Redis 并回填 L1 v1，got %q ok=%v", v, ok)
+	}
+	c1.Del(ctx, key) // 删 Redis + 广播，c2 本地 L1 应被清
+	waitMiss(t, c2, key)
+
+	c1.Set(ctx, key, "v2", time.Minute)
+	if v, ok := c2.Get(ctx, key); !ok || v != "v2" {
+		t.Fatalf("c2 应回源 v2，got %q ok=%v", v, ok)
+	}
+	c1.DelPattern(ctx, "l1:cross:*")
+	waitMiss(t, c2, key)
+}
+
+func waitMiss(t *testing.T, c *Cache, key string) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, ok := c.Get(context.Background(), key); !ok {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("key %s 仍命中：跨实例失效广播未生效", key)
+}

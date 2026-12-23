@@ -359,6 +359,20 @@ CREATE TABLE IF NOT EXISTS novel_audit_log (
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='审计日志表';
 
 -- ------------------------------------------------------------
+-- 事务性副作用任务表（outbox）：与业务写入同事务登记，后台 worker 重试直至成功
+-- （搜索索引同步 / CDN 失效 / 缓存失效）。存量库启动时也会幂等建表。
+-- ------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS novel_outbox (
+  id          BIGINT UNSIGNED NOT NULL PRIMARY KEY,
+  kind        VARCHAR(32)  NOT NULL COMMENT '任务类型：search_sync/cdn_purge/cache_del/cache_del_pattern',
+  payload     VARCHAR(512) NOT NULL DEFAULT '' COMMENT '任务参数（book_id / JSON / key / pattern）',
+  attempts    INT          NOT NULL DEFAULT 0 COMMENT '已失败次数',
+  next_try_at DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '下次可执行时间',
+  created_at  DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  KEY idx_next_try (next_try_at, id)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='副作用任务表';
+
+-- ------------------------------------------------------------
 -- 存量库迁移段（付款订单套餐字段 / 套餐唯一键 / 邮箱可空）。
 -- 注意：MySQL 8 的 ADD COLUMN 不幂等，以下三条只对旧库手动执行一次，
 -- 不放进下方自动执行段：
